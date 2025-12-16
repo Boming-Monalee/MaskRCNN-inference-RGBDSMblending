@@ -98,10 +98,10 @@ If these do not match, the pipeline will:
 ```bash
 python infer_single_image.py \
   --config configs/resnet50_mask_rcnn.yaml \
-  --checkpoint checkpoints/checkpoint_best_metric.pth \
+  --checkpoint checkpoint_best_metric.pth \
   --image GoogleCanada1_256__43.6465737_-79.55323969999999.jpg \
-  --ndsm  GoogleCanada1_256__43.6465737_-79.55323969999999_ndsm.tif \
-  --polygon-wkt roof_planes_pixels.wkt \
+  --ndsm GoogleCanada1_256__43.6465737_-79.55323969999999_dsm.tiff \
+  --polygon-wkt roof_planes_pixels_from_json.wkt \
   --wkt-img-width 256 --wkt-img-height 256 \
   --model-img-width 1024 --model-img-height 1024 \
   --out-dir results \
