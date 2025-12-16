@@ -1,19 +1,25 @@
-# Single-Image Inference (Mask R-CNN + nDSM Edge Blending) — Minimal, Single GPU
+# Single-Image Inference (Mask R-CNN + nDSM Edge Blending + WKT Polygon) — Minimal, Single GPU
 
 This README describes how to run a **single-image inference** pipeline on **one GPU** (CPU fallback supported) using your Mask R-CNN project code, with an **in-memory preprocessing step** that blends **RGB + nDSM** *only inside a polygon mask*.
 
-The pipeline includes:
+In this version, the polygon is provided as a **`.wkt` file** (instead of JSON).  
+If the WKT coordinate space size does not match the model input size (default **1024×1024**), the WKT is **scaled** before converting to a mask.
+
+---
+
+## Pipeline Overview
 
 1. Load config  
-2. Build model + load checkpoint (weights) via a **dedicated function**  
-3. Load **one RGB image + one nDSM (.tif) + one polygon json**  
-4. Convert `polygon.json["segmentation"]` → binary mask  
-5. Run **masked blending** (in memory only; blended image is **not saved**)  
-6. Forward inference on the blended image  
-7. Post-processing (instance suppression + overlap resolution)  
-8. Save results (`predictions.json`)  
-9. **Optionally** export masks (**binary .npy arrays**)  
-10. **Optionally** save a visualization overlay image (overlay is drawn on the **original RGB**)
+2. Build model + load checkpoint (weights) via a dedicated function  
+3. Load **one RGB image + one nDSM (.tif) + one polygon WKT**  
+4. Read WKT → polygons → (optional) scale to model size  
+5. Convert polygons → binary mask  
+6. Run **masked blending** (in memory only; blended image is **not saved**)  
+7. Forward inference on the blended image  
+8. Post-processing (instance suppression + overlap resolution)  
+9. Save results (`predictions.json`)  
+10. Optionally export masks (`.npy`)  
+11. Optionally save a visualization overlay image (overlay is drawn on the **RGB image used for inference**, i.e., resized to model size if resizing happens)
 
 ---
 
@@ -45,27 +51,49 @@ You must provide **three inputs**:
 
 - `--image` : RGB image (`.jpg/.png/.tif/...`)
 - `--ndsm` : nDSM raster (`.tif`) aligned to the image (will be resized if shape differs)
-- `--polygon-json` : a JSON file containing a COCO-style polygon under key **`segmentation`**
+- `--polygon-wkt` : polygon(s) in WKT format (`.wkt`)
 
-### `polygon.json` expected format (minimal)
+### WKT format
 
-```json
-{
-  "segmentation": [
-    [x1, y1, x2, y2, x3, y3, ...],
-    [x1, y1, x2, y2, x3, y3, ...]
-  ]
-}
-```
+The `.wkt` file can contain one WKT geometry, or multiple WKT geometries (one per line).  
+Supported common cases include:
+
+- `POLYGON((x y, x y, ...))`
+- `MULTIPOLYGON(((x y, x y, ...)), ((x y, x y, ...)))`
+
+Z values (e.g., `x y z`) are ignored (only `x y` are used).
+
+---
+
+## Size Handling (WKT scaling)
+
+Two size concepts matter:
+
+1) **WKT image size**: the width/height that the WKT coordinates were created against  
+2) **Model input size**: the width/height your model expects (default **1024×1024**)
+
+If these do not match, the pipeline will:
+
+- scale WKT coordinates from `(wkt_img_width, wkt_img_height)` → `(model_img_width, model_img_height)`
+- resize RGB and nDSM to `(model_img_width, model_img_height)` before preprocessing & inference
+
+### Parameters
+
+- `--wkt-img-width`, `--wkt-img-height`  
+  (optional) the image size used when generating WKT coordinates  
+  If not provided, the code assumes WKT already matches the model input size.
+
+- `--model-img-width`, `--model-img-height`  
+  (optional) model input size, defaults to **1024×1024**
 
 ---
 
 ## Inference
 
 - `infer_single_image.py`  
-  Single-GPU inference script. Produces **`predictions.json`** and optional outputs.
+  Single-GPU inference script. Produces `predictions.json` and optional outputs.
 
-How to run:
+### Example (WKT generated from a 256×256 coordinate space, model expects 1024×1024)
 
 ```bash
 python infer_single_image.py \
@@ -73,10 +101,25 @@ python infer_single_image.py \
   --checkpoint checkpoints/checkpoint_best_metric.pth \
   --image GoogleCanada1_256__43.6465737_-79.55323969999999.jpg \
   --ndsm  GoogleCanada1_256__43.6465737_-79.55323969999999_ndsm.tif \
-  --polygon-json GoogleCanada1_256__43.6465737_-79.55323969999999.json \
+  --polygon-wkt roof_planes_pixels.wkt \
+  --wkt-img-width 256 --wkt-img-height 256 \
+  --model-img-width 1024 --model-img-height 1024 \
   --out-dir results \
   --save-vis \
   --export-masks
+```
+
+### Example (WKT already matches 1024×1024)
+
+```bash
+python infer_single_image.py \
+  --config configs/resnet50_mask_rcnn.yaml \
+  --checkpoint checkpoints/checkpoint_best_metric.pth \
+  --image xxx.jpg \
+  --ndsm  xxx_ndsm.tif \
+  --polygon-wkt xxx.wkt \
+  --out-dir results \
+  --save-vis
 ```
 
 ### Optional preprocessing knobs
@@ -86,22 +129,6 @@ Defaults match your preprocessing code:
 - `--edge-weight` (default `0.3`)
 - `--filter-type`  (`mean` or `gaussian`, default `mean`)
 - `--rgb-weighting` (default `0.7`)
-
-Example:
-
-```bash
-python infer_single_image.py \
-  --config configs/resnet50_mask_rcnn.yaml \
-  --checkpoint checkpoints/checkpoint_best_metric.pth \
-  --image xxx.jpg \
-  --ndsm xxx_ndsm.tif \
-  --polygon-json xxx.json \
-  --out-dir results \
-  --edge-weight 0.35 \
-  --filter-type mean \
-  --rgb-weighting 0.7 \
-  --save-vis
-```
 
 ---
 
@@ -121,7 +148,7 @@ OUT/
 
 Notes:
 - The **blended image is never written to disk** (used only as model input).
-- The overlay visualization is drawn on the **original RGB image** (easier to interpret).
+- If resizing to model size occurs, the overlay is drawn on the **resized RGB** (the same spatial size as masks).
 
 ---
 
