@@ -1,0 +1,31 @@
+# configs/default.yaml
+
+train:
+  epochs: 200
+  batch_size: 18
+  num_workers: 4
+  lr: 0.005
+  final_lr: 0.0005
+  lr_decay_epochs: 200
+  weight_decay: 1e-4
+  momentum: 0.9
+  amp: false              # use mixed precision or not
+  resume: null           # e.g. "checkpoints/checkpoint_latest.pth" (relative to exp-dir) or absolute path
+
+model:
+  type: "mask_rcnn"
+  backbone: "resnet50"      # 或 "resnet50v2"
+  num_classes: 2
+  use_coco_pretrained: true
+  pretrained_weights: null
+
+log:
+  log_interval: 50       # iterations
+  eval_interval: 1       # epochs
+  save_interval: 2       # epochs
+  vis_interval: 5        # epochs
+  test_score_thr: 0.5    # score threshold for test visualizations
+
+metric:
+  main_metric: "weighted_mask_iou"  # used to select best_metric checkpoint
+  iou_threshold: 0.5                # IoU threshold for matching in detection metrics

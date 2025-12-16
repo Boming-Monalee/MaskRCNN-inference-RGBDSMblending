@@ -1,0 +1,10 @@
+# requirements.txt
+
+numpy
+Pillow
+PyYAML
+pycocotools
+torch
+torchvision
+opencv-python
+tifffile
