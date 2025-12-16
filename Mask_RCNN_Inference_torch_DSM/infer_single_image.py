@@ -8,7 +8,7 @@ Now supports in-memory DSM-edge blending preprocessing (masked by polygon json):
 Inputs:
   --image         RGB image
   --ndsm          nDSM tif
-  --polygon-json  polygon json (expects dict with key "segmentation")
+  --polygon-wkt  polygon json (expects dict with key "segmentation")
 
 Outputs (out_dir/):
   - predictions.json                      (always)
@@ -18,7 +18,7 @@ Outputs (out_dir/):
 
 import argparse, yaml, json
 from pathlib import Path
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Tuple, Optional
 
 import numpy as np
 import torch
@@ -109,6 +109,117 @@ def load_polygons_from_json(poly_json_path: Path) -> List[List[float]]:
 
     return seg
 
+# ------------------------------------------------------------
+# 3) polygon WKT loader (minimal)
+#    output: List[List[float]] in COCO polygon format: [x1,y1,x2,y2,...]
+# ------------------------------------------------------------
+def _parse_wkt_coordinate_lists(wkt_text: str) -> List[str]:
+    """
+    Extract inner-most coordinate lists from WKT parentheses.
+
+    Works for POLYGON((...)), MULTIPOLYGON(((...))), and multiple rings.
+    Returns a list of strings like: "x y, x y, x y, ..."
+    """
+    wkt_text = wkt_text.strip()
+    if not wkt_text:
+        return []
+
+    segments: List[str] = []
+    stack: List[str] = []
+
+    for ch in wkt_text:
+        if ch == "(":
+            stack.append("")
+        elif ch == ")":
+            if not stack:
+                continue
+            seg = stack.pop().strip()
+            # only keep coordinate-like segments (contain digits)
+            if any(c.isdigit() for c in seg):
+                segments.append(seg)
+        else:
+            if stack:
+                stack[-1] += ch
+
+    return segments
+
+
+def _coord_list_to_polygon(seg: str) -> List[float]:
+    """
+    "x y, x y, ..." -> [x1,y1,x2,y2,...]
+    If there is Z value, we ignore it.
+    """
+    poly: List[float] = []
+    parts = [p.strip() for p in seg.split(",") if p.strip()]
+    for p in parts:
+        nums = p.split()
+        if len(nums) < 2:
+            continue
+        x = float(nums[0])
+        y = float(nums[1])
+        poly.extend([x, y])
+    return poly
+
+
+def _scale_polygons(
+    polygons: List[List[float]],
+    src_w: float,
+    src_h: float,
+    dst_w: float,
+    dst_h: float,
+) -> List[List[float]]:
+    if src_w <= 0 or src_h <= 0:
+        return polygons
+    if src_w == dst_w and src_h == dst_h:
+        return polygons
+
+    sx = float(dst_w) / float(src_w)
+    sy = float(dst_h) / float(src_h)
+
+    scaled: List[List[float]] = []
+    for poly in polygons:
+        if len(poly) < 6:
+            continue
+        out = poly.copy()
+        for i in range(0, len(out), 2):
+            out[i] = out[i] * sx
+            out[i + 1] = out[i + 1] * sy
+        scaled.append(out)
+    return scaled
+
+
+def load_polygons_from_wkt(
+    wkt_path: Path,
+    src_w: Optional[int] = None,
+    src_h: Optional[int] = None,
+    dst_w: Optional[int] = None,
+    dst_h: Optional[int] = None,
+) -> List[List[float]]:
+    """
+    Read .wkt file and return polygons in COCO polygon format.
+
+    - Supports one WKT geometry per file, or multiple lines (each line a WKT).
+    - If src_w/src_h and dst_w/dst_h provided and differ, polygon coordinates are scaled.
+    """
+    text = wkt_path.read_text(encoding="utf-8", errors="ignore")
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+
+    polygons: List[List[float]] = []
+
+    # allow multiple WKT lines
+    wkts = lines if lines else ([text.strip()] if text.strip() else [])
+    for w in wkts:
+        coord_lists = _parse_wkt_coordinate_lists(w)
+        for seg in coord_lists:
+            poly = _coord_list_to_polygon(seg)
+            if len(poly) >= 6:
+                polygons.append(poly)
+
+    if (src_w is not None) and (src_h is not None) and (dst_w is not None) and (dst_h is not None):
+        polygons = _scale_polygons(polygons, src_w, src_h, dst_w, dst_h)
+
+    return polygons
+
 
 # ------------------------------------------------------------
 # 4) build tensor with in-memory blending (no saving)
@@ -116,25 +227,43 @@ def load_polygons_from_json(poly_json_path: Path) -> List[List[float]]:
 def read_blended_tensor(
     img_path: Path,
     ndsm_path: Path,
-    poly_json_path: Path,
+    poly_wkt_path: Path,
+    wkt_img_width: Optional[int] = None,
+    wkt_img_height: Optional[int] = None,
+    model_img_width: int = 1024,
+    model_img_height: int = 1024,
     edge_weight: float = 0.3,
     filter_type: str = "mean",
     rgb_weighting: float = 0.7,
 ) -> Tuple[Image.Image, torch.Tensor]:
     """
     Returns:
-      orig_pil: original RGB (for visualization overlay)
+      orig_pil: RGB used for visualization overlay (after resize to model size if enabled)
       img_t:    tensor from blended image (for model inference)
     """
-    rgb = load_image(img_path)          # uint8 HxWx3
-    ndsm = load_ndsm(ndsm_path)         # float32 HxW
+    rgb = load_image(img_path)          # uint8 HxWx3  (from preprocess_dsm_edge.py)
+    ndsm = load_ndsm(ndsm_path)         # float32 HxW  (from preprocess_dsm_edge.py)
 
-    # Ensure shape match
-    if rgb.shape[:2] != ndsm.shape[:2]:
-        ndsm = cv2.resize(ndsm, (rgb.shape[1], rgb.shape[0]))
+    # --- Resize rgb/ndsm to model input size (default 1024x1024) ---
+    if (rgb.shape[1] != model_img_width) or (rgb.shape[0] != model_img_height):
+        rgb = cv2.resize(rgb, (model_img_width, model_img_height), interpolation=cv2.INTER_LINEAR)
+    if (ndsm.shape[1] != model_img_width) or (ndsm.shape[0] != model_img_height):
+        ndsm = cv2.resize(ndsm, (model_img_width, model_img_height), interpolation=cv2.INTER_LINEAR)
 
-    polygons = load_polygons_from_json(poly_json_path)
-    mask = create_mask_from_polygons(polygons, rgb.shape[:2])  # uint8 0/255
+    # --- WKT -> polygons (optionally scaled from wkt_img_(w,h) -> model_img_(w,h)) ---
+    # If wkt_img_width/height not provided, assume WKT already matches model size.
+    src_w = wkt_img_width if wkt_img_width is not None else model_img_width
+    src_h = wkt_img_height if wkt_img_height is not None else model_img_height
+
+    polygons = load_polygons_from_wkt(
+        poly_wkt_path,
+        src_w=src_w,
+        src_h=src_h,
+        dst_w=model_img_width,
+        dst_h=model_img_height,
+    )
+
+    mask = create_mask_from_polygons(polygons, (model_img_height, model_img_width))  # uint8 0/255
 
     blended = preprocess_masked(
         rgb=rgb,
@@ -148,6 +277,7 @@ def read_blended_tensor(
     orig_pil = Image.fromarray(rgb, mode="RGB")
     img_t = F.to_tensor(Image.fromarray(blended, mode="RGB"))  # float32 [0,1], CxHxW
     return orig_pil, img_t
+
 
 
 # ------------------------------------------------------------
@@ -306,7 +436,16 @@ def parse_args():
 
     p.add_argument("--image", type=str, required=True)
     p.add_argument("--ndsm", type=str, required=True)
-    p.add_argument("--polygon-json", type=str, required=True)
+    
+    p.add_argument("--polygon-wkt", type=str, required=True)
+    
+    # WKT coordinate space (source) size
+    p.add_argument("--wkt-img-width", type=int, default=None, help="width that the WKT coordinates are based on")
+    p.add_argument("--wkt-img-height", type=int, default=None, help="height that the WKT coordinates are based on")
+    
+    # Model input size (target), default 1024x1024
+    p.add_argument("--model-img-width", type=int, default=1024)
+    p.add_argument("--model-img-height", type=int, default=1024)
 
     p.add_argument("--out-dir", type=str, required=True)
 
@@ -328,8 +467,8 @@ def main():
 
     img_path = Path(args.image)
     ndsm_path = Path(args.ndsm)
-    poly_path = Path(args.polygon_json)
-
+    poly_path = Path(args.polygon_wkt)
+    
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
 
@@ -349,7 +488,11 @@ def main():
     img_pil, img_t = read_blended_tensor(
         img_path=img_path,
         ndsm_path=ndsm_path,
-        poly_json_path=poly_path,
+        poly_wkt_path=poly_path,
+        wkt_img_width=args.wkt_img_width,
+        wkt_img_height=args.wkt_img_height,
+        model_img_width=args.model_img_width,
+        model_img_height=args.model_img_height,
         edge_weight=float(args.edge_weight),
         filter_type=str(args.filter_type),
         rgb_weighting=float(args.rgb_weighting),
@@ -394,8 +537,10 @@ python infer_single_image.py \
   --config configs/resnet50_mask_rcnn.yaml \
   --checkpoint checkpoint_best_metric.pth \
   --image GoogleCanada1_256__43.6465737_-79.55323969999999.jpg \
-  --ndsm  GoogleCanada1_256__43.6465737_-79.55323969999999_dsm.tiff \
-  --polygon-json GoogleCanada1_256__43.6465737_-79.55323969999999.json \
+  --ndsm GoogleCanada1_256__43.6465737_-79.55323969999999_dsm.tiff \
+  --polygon-wkt roof_planes_pixels_from_json.wkt \
+  --wkt-img-width 1024 --wkt-img-height 1024 \
+  --model-img-width 1024 --model-img-height 1024 \
   --out-dir results \
   --save-vis \
   --export-masks
